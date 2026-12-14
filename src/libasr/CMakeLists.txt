@@ -46,6 +46,15 @@ set(SRC
     codegen/wasm_to_x86.cpp
     codegen/wasm_to_x64.cpp
     codegen/wasm_utils.cpp
+    codegen/native/cmm.cpp
+    codegen/native/mach.cpp
+    codegen/native/select.cpp
+    codegen/native/liveness.cpp
+    codegen/native/linscan.cpp
+    codegen/native/amd64_select.cpp
+    codegen/native/amd64_emit.cpp
+    codegen/native/native.cpp
+    codegen/native/asr_to_cmm.cpp
 
     pass/nested_vars.cpp
     pass/specialize_procedure_arguments.cpp

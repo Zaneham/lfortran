@@ -403,6 +403,7 @@ namespace LCompilers::CommandLineInterface {
         app.add_flag("--show-cpp", opts.show_cpp, "Show C++ translation source for the given file and exit")->group(group_output_debugging_options);
         app.add_flag("--show-c", opts.show_c, "Show C translation source for the given file and exit")->group(group_output_debugging_options);
         app.add_flag("--show-asm", opts.show_asm, "Show assembly for the given file and exit")->group(group_output_debugging_options);
+        app.add_flag("--show-cmm", opts.show_cmm, "Show Cmm of the native backend for the given file and exit")->group(group_output_debugging_options);
         app.add_flag("--show-wat", opts.show_wat, "Show WAT (WebAssembly Text Format) and exit")->group(group_output_debugging_options);
         app.add_flag("--show-julia", opts.show_julia, "Show Julia translation source for the given file and exit")->group(group_output_debugging_options);
         app.add_flag("--show-lean", opts.show_lean, "Show Lean 4 translation source for the given file and exit (prototype)")->group(group_output_debugging_options);

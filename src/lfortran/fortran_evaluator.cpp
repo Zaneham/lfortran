@@ -41,6 +41,8 @@
 #include <lfortran/fortran_evaluator.h>
 #include <libasr/codegen/asr_to_cpp.h>
 #include <libasr/codegen/asr_to_c.h>
+#include <libasr/codegen/native/asr_to_cmm.h>
+#include <libasr/codegen/native/native.h>
 #include <libasr/codegen/asr_to_wasm.h>
 #include <libasr/codegen/asr_to_julia.h>
 #include <libasr/codegen/asr_to_lean.h>
@@ -1990,6 +1992,31 @@ Result<std::string> FortranEvaluator::get_c3(ASR::TranslationUnit_t &asr,
     compiler_options.po = std::move(pass_options);
     // ASR pass -> C
     return asr_to_c(al, asr, diagnostics, compiler_options, default_lower_bound);
+}
+
+Result<std::string> FortranEvaluator::get_native(ASR::TranslationUnit_t &asr,
+        diag::Diagnostics &diagnostics, LCompilers::PassManager& pass_manager,
+        bool show_cmm)
+{
+    Allocator al(64*1024*1024);
+    compiler_options.po.always_run = false;
+    compiler_options.po.run_fun = "f";
+    pass_manager.apply_passes(al, &asr, compiler_options.po, diagnostics);
+    if (diagnostics.has_error()) return Error();
+    CmmProg *prog = asr_to_cmm(al, asr, diagnostics);
+    if (prog == nullptr) return Error();
+    std::string out;
+    std::string err;
+    if (show_cmm) {
+        cmm_print(prog, out);
+        return out;
+    }
+    if (!native_compile(al, prog, MACH_AMD64, out, err)) {
+        diagnostics.add(diag::Diagnostic("native backend: " + err,
+            diag::Level::Error, diag::Stage::CodeGen));
+        return Error();
+    }
+    return out;
 }
 
 Result<std::string> FortranEvaluator::get_gpu_kernel_source(

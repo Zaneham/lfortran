@@ -506,3 +506,23 @@ if (APPLE)
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/test_gpu_metal_memory.sh)
     set_tests_properties(test_gpu_metal_memory PROPERTIES TIMEOUT 180)
 endif()
+
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    add_executable(native_gen native_gen.cpp)
+    target_link_libraries(native_gen asr)
+    add_custom_command(
+        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/native_gen.s
+        COMMAND native_gen > ${CMAKE_CURRENT_BINARY_DIR}/native_gen.s
+        DEPENDS native_gen
+    )
+    add_custom_command(
+        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/native_gen.o
+        COMMAND ${CMAKE_C_COMPILER} -c ${CMAKE_CURRENT_BINARY_DIR}/native_gen.s
+            -o ${CMAKE_CURRENT_BINARY_DIR}/native_gen.o
+        DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/native_gen.s
+    )
+    add_executable(native_check native_check.c
+        ${CMAKE_CURRENT_BINARY_DIR}/native_gen.o)
+    target_link_libraries(native_check m)
+    add_test(native_check ${PROJECT_BINARY_DIR}/native_check)
+endif()

@@ -51,6 +51,7 @@ namespace LCompilers::CommandLineInterface {
         bool show_cpp = false;
         bool show_c = false;
         bool show_asm = false;
+        bool show_cmm = false;
         bool show_wat = false;
         bool show_julia = false;
         bool show_lean = false;

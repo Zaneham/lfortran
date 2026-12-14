@@ -114,7 +114,7 @@ namespace lsi = LCompilers::LLanguageServer::Interface;
 #endif
 
 enum Backend {
-    llvm, c, cpp, x86, wasm, fortran, mlir, lean
+    llvm, c, cpp, x86, wasm, fortran, mlir, lean, native
 };
 
 // The private directory of the intermediate files of this invocation: the
@@ -925,6 +925,43 @@ int emit_c(const std::string &infile,
     std::cerr << diagnostics.render(lm, compiler_options);
     if (c_result.ok) {
         std::cout << c_result.result;
+        return 0;
+    } else {
+        LCOMPILERS_ASSERT(diagnostics.has_error())
+        return 1;
+    }
+}
+
+int emit_native(const std::string &infile,
+    LCompilers::PassManager& pass_manager, CompilerOptions &compiler_options,
+    bool show_cmm)
+{
+    std::string input = read_file_ok(infile);
+
+    LCompilers::FortranEvaluator fe(compiler_options);
+    LCompilers::LocationManager lm;
+    LCompilers::diag::Diagnostics diagnostics;
+    {
+        LCompilers::LocationManager::FileLocations fl;
+        fl.in_filename = infile;
+        lm.files.push_back(fl);
+        lm.file_ends.push_back(LCompilers::LFortran::source_offset(input.size()));
+    }
+    LCompilers::Result<LCompilers::ASR::TranslationUnit_t*>
+        r = fe.get_asr2(input, lm, diagnostics);
+    std::cerr << diagnostics.render(lm, compiler_options);
+    if (!r.ok) {
+        LCOMPILERS_ASSERT(diagnostics.has_error())
+        return 2;
+    }
+    diagnostics.diagnostics.clear();
+    LCompilers::ASR::TranslationUnit_t* asr = r.result;
+
+    LCompilers::Result<std::string> res = fe.get_native(*asr, diagnostics,
+        pass_manager, show_cmm);
+    std::cerr << diagnostics.render(lm, compiler_options);
+    if (res.ok) {
+        std::cout << res.result;
         return 0;
     } else {
         LCOMPILERS_ASSERT(diagnostics.has_error())
@@ -2095,6 +2132,85 @@ int compile_to_object_file_c(const std::string &infile,
     return 0;
 }
 
+int compile_to_object_file_native(const std::string &infile,
+        const std::string &outfile, bool verbose, bool assembly,
+        LCompilers::PassManager pass_manager,
+        CompilerOptions &compiler_options,
+        bool arg_c,
+        bool *found_main)
+{
+    std::string input = read_file_ok(infile);
+
+    LCompilers::FortranEvaluator fe(compiler_options);
+    LCompilers::LocationManager lm;
+    {
+        LCompilers::LocationManager::FileLocations fl;
+        fl.in_filename = infile;
+        lm.files.push_back(fl);
+        lm.file_ends.push_back(LCompilers::LFortran::source_offset(input.size()));
+    }
+    LCompilers::diag::Diagnostics diagnostics;
+    LCompilers::Result<LCompilers::ASR::TranslationUnit_t*>
+        r = fe.get_asr2(input, lm, diagnostics);
+    std::cerr << diagnostics.render(lm, compiler_options);
+    if (!r.ok || diagnostics.has_error()) {
+        LCOMPILERS_ASSERT(diagnostics.has_error())
+        return 2;
+    }
+    diagnostics.diagnostics.clear();
+    LCompilers::ASR::TranslationUnit_t* asr = r.result;
+
+    {
+        int err = save_mod_files(*asr, compiler_options, lm);
+        if (err) return err;
+    }
+
+    if (!LCompilers::ASRUtils::main_program_present(*asr) && !arg_c) {
+        diagnostics.add(LCompilers::diag::Diagnostic(
+            "no main program found; cannot build an executable. "
+            "To compile this file as a library, use the `-c` option.",
+            LCompilers::diag::Level::Error,
+            LCompilers::diag::Stage::Semantic, {})
+        );
+        std::cerr << diagnostics.render(lm, compiler_options);
+        return 1;
+    }
+    if (LCompilers::ASRUtils::main_program_present(*asr) && found_main) {
+        *found_main = true;
+    }
+
+    diagnostics.diagnostics.clear();
+    LCompilers::Result<std::string> res
+        = fe.get_native(*asr, diagnostics, pass_manager, false);
+    std::cerr << diagnostics.render(lm, compiler_options);
+    if (!res.ok) {
+        LCOMPILERS_ASSERT(diagnostics.has_error())
+        return 5;
+    }
+
+    std::string sfile = assembly ? outfile : temp_dir.file(
+        std::filesystem::path(outfile).filename().string() + ".s");
+    {
+        std::ofstream out;
+        out.open(sfile);
+        out << res.result;
+    }
+    if (assembly) return 0;
+
+    std::string CC = get_c_compiler("cc");
+    std::string cmd = CC + " -o " + quote_path(outfile) + " -c "
+        + quote_path(sfile);
+    if (verbose) {
+        std::cout << cmd << std::endl;
+    }
+    int err = system(cmd.c_str());
+    if (err) {
+        std::cout << "The command '" + cmd + "' failed." << std::endl;
+        return 11;
+    }
+    return 0;
+}
+
 int compile_to_binary_fortran(const std::string &infile,
         const std::string &outfile,
         CompilerOptions &compiler_options, LCompilers::PassManager& pass_manager) {
@@ -2753,7 +2869,7 @@ int link_executable(const std::vector<std::string> &infiles,
             }
         }
 #endif
-    } else if (backend == Backend::c) {
+    } else if (backend == Backend::c || backend == Backend::native) {
         std::string CC = get_c_compiler("gcc");
         std::string cmd = CC + " -o " + outfile + " ";
         std::string base_path = "\"" + runtime_library_dir + "\"";
@@ -3275,8 +3391,10 @@ int main_app(int argc, char *argv[]) {
         backend = Backend::mlir;
     } else if (opts.arg_backend == "lean") {
         backend = Backend::lean;
+    } else if (opts.arg_backend == "native") {
+        backend = Backend::native;
     } else {
-        std::cerr << "The backend must be one of: llvm, c, cpp, x86, wasm, fortran, mlir, lean." << std::endl;
+        std::cerr << "The backend must be one of: llvm, c, cpp, x86, wasm, fortran, mlir, lean, native." << std::endl;
         return 1;
     }
 
@@ -3412,6 +3530,14 @@ int main_app(int argc, char *argv[]) {
         return 1;
 #endif
     }
+    if (opts.show_cmm) {
+        return emit_native(opts.arg_file, lfortran_pass_manager,
+                           compiler_options, true);
+    }
+    if (opts.show_asm && backend == Backend::native) {
+        return emit_native(opts.arg_file, lfortran_pass_manager,
+                           compiler_options, false);
+    }
     if (opts.show_asm) {
 #ifdef HAVE_LFORTRAN_LLVM
         return emit_asm(opts.arg_file, lfortran_pass_manager,
@@ -3478,6 +3604,10 @@ int main_app(int argc, char *argv[]) {
             std::cerr << "The -S option requires the LLVM backend to be enabled. Recompile with `WITH_LLVM=yes`." << std::endl;
             return 1;
 #endif
+        } else if (backend == Backend::native) {
+            return compile_to_object_file_native(opts.arg_file, outfile,
+                opts.arg_v, true, lfortran_pass_manager, compiler_options,
+                true, nullptr);
         } else if (backend == Backend::cpp) {
             std::cerr << "The C++ backend does not work with the -S option yet." << std::endl;
             return 1;
@@ -3499,6 +3629,9 @@ int main_app(int argc, char *argv[]) {
         } else if (backend == Backend::c) {
             result = compile_to_object_file_c(opts.arg_file, outfile, opts.arg_v, false,
                     rtlib_c_header_dir, lfortran_pass_manager, compiler_options, opts.arg_c, nullptr);
+        } else if (backend == Backend::native) {
+            result = compile_to_object_file_native(opts.arg_file, outfile, opts.arg_v, false,
+                    lfortran_pass_manager, compiler_options, opts.arg_c, nullptr);
         } else if (backend == Backend::cpp) {
             result = compile_to_object_file_cpp(opts.arg_file, outfile, opts.arg_v, false,
                     true, rtlib_c_header_dir, compiler_options, opts.arg_c, nullptr);
@@ -3581,6 +3714,9 @@ int main_app(int argc, char *argv[]) {
             } else if (backend == Backend::c) {
                 err = compile_to_object_file_c(arg_file, tmp_o, opts.arg_v,
                         false, rtlib_c_header_dir, lfortran_pass_manager, compiler_options, true, &found_main);
+            } else if (backend == Backend::native) {
+                err = compile_to_object_file_native(arg_file, tmp_o, opts.arg_v,
+                        false, lfortran_pass_manager, compiler_options, true, &found_main);
             } else if (backend == Backend::fortran) {
                 err = compile_to_binary_fortran(arg_file, tmp_o, compiler_options, lfortran_pass_manager);
             } else if (backend == Backend::wasm) {
@@ -3621,7 +3757,7 @@ int main_app(int argc, char *argv[]) {
     } else {
         if ((any_fortran_src || any_asr_src) && !found_main && err_ == 0
                 && (backend == Backend::llvm || backend == Backend::c
-                    || backend == Backend::cpp)) {
+                    || backend == Backend::cpp || backend == Backend::native)) {
             std::cerr << "semantic error: no main program found; "
                 "cannot build an executable. To compile this file as a "
                 "library, use the `-c` option." << std::endl;
