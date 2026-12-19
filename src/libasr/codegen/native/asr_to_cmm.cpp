@@ -15,7 +15,8 @@ enum {
 };
 
 enum {
-    A2C_MAXDEPTH = 4000
+    A2C_MAXDEPTH = 4000,
+    A2C_MAXSTACK = 4096
 };
 
 struct A2CVar {
@@ -30,6 +31,11 @@ struct A2CType {
     int32_t size;
 };
 
+struct A2CStr {
+    int32_t ptr;
+    int32_t len;
+};
+
 struct A2CLoop {
     const char *name;
     int32_t next;
@@ -42,18 +48,24 @@ struct A2C {
     CmmFun *f;
     diag::Diagnostics *diag;
     bool failed;
+    bool busy;
     int32_t depth;
     int32_t nstrings;
     const ASR::Variable_t *retvar;
     std::map<const ASR::Variable_t*, A2CVar> locals;
     std::map<const ASR::Variable_t*, A2CVar> globals;
     std::map<std::string, const char*> strings;
+    std::map<ASR::expr_t*, int32_t> pre;
+    std::map<ASR::expr_t*, A2CStr> spre;
+    Vec<A2CVar> owned;
     Vec<A2CLoop> loops;
     Vec<ASR::Function_t*> funs;
 };
 
 static void a2c_stmts(A2C *A, ASR::stmt_t **body, size_t n);
 static int32_t a2c_expr(A2C *A, ASR::expr_t *e);
+static ASR::StringConstant_t *a2c_strconst(ASR::expr_t *e);
+static int32_t a2c_allocator(A2C *A);
 
 static int32_t a2c_fail(A2C *A, const Location &loc, const std::string &what) {
     if (!A->failed) {
@@ -106,6 +118,19 @@ static bool a2c_type(ASR::ttype_t *t, A2CType *T) {
         default: return false;
     }
     return true;
+}
+
+static ASR::String_t *a2c_strtype(ASR::ttype_t *t) {
+    if (t == nullptr) return nullptr;
+    if (ASR::is_a<ASR::Allocatable_t>(*t)) {
+        t = ASR::down_cast<ASR::Allocatable_t>(t)->m_type;
+    }
+    if (!ASR::is_a<ASR::String_t>(*t)) return nullptr;
+    ASR::String_t *s = ASR::down_cast<ASR::String_t>(t);
+    if (s->m_kind != 1 || s->m_physical_type != ASR::DescriptorString) {
+        return nullptr;
+    }
+    return s;
 }
 
 static int32_t a2c_wrap(A2C *A, int32_t e, int32_t size) {
@@ -333,6 +358,237 @@ static int32_t a2c_cast(A2C *A, ASR::Cast_t *x) {
     }
 }
 
+static bool a2c_enter(A2C *A) {
+    if (A->busy || A->f->nodes.n != (size_t)A->f->stmt_lo) return false;
+    A->busy = true;
+    return true;
+}
+
+static const A2CVar *a2c_strvar(A2C *A, ASR::expr_t *e) {
+    const ASR::Variable_t *v = a2c_variable(e);
+    if (v == nullptr || a2c_strtype(v->m_type) == nullptr) return nullptr;
+    return a2c_lookup(A, v);
+}
+
+static int32_t a2c_lenaddr(A2C *A, const A2CVar *s) {
+    return cmm_op2(A->f, CMM_ADDI, a2c_addr(A, s), cmm_int(A->f, 8));
+}
+
+static int32_t a2c_sptr(A2C *A, ASR::expr_t *e) {
+    CmmFun *f = A->f;
+    ASR::StringConstant_t *c = a2c_strconst(e);
+    if (c != nullptr) return cmm_sym(f, a2c_literal(A, c->m_s));
+    auto it = A->spre.find(e);
+    if (it != A->spre.end()) return cmm_var(f, it->second.ptr);
+    const A2CVar *s = a2c_strvar(A, e);
+    if (s == nullptr) return a2c_fail(A, e->base.loc, "this string expression");
+    return cmm_load(f, CMM_W64, a2c_addr(A, s));
+}
+
+static int32_t a2c_slen(A2C *A, ASR::expr_t *e) {
+    CmmFun *f = A->f;
+    ASR::StringConstant_t *c = a2c_strconst(e);
+    if (c != nullptr) return cmm_int(f, (int64_t)strlen(c->m_s));
+    auto it = A->spre.find(e);
+    if (it != A->spre.end()) return cmm_var(f, it->second.len);
+    const A2CVar *s = a2c_strvar(A, e);
+    if (s == nullptr) return a2c_fail(A, e->base.loc, "this string expression");
+    return cmm_load(f, CMM_W64, a2c_lenaddr(A, s));
+}
+
+static void a2c_clamp(A2C *A, int32_t var) {
+    CmmFun *f = A->f;
+    cmm_if(f, cmm_cmp(f, CMM_CMPI, CMM_LT, cmm_var(f, var), cmm_int(f, 0)));
+    cmm_assign(f, var, cmm_int(f, 0));
+    cmm_end(f);
+}
+
+static void a2c_section(A2C *A, ASR::StringSection_t *x) {
+    CmmFun *f = A->f;
+    if (x->m_step != nullptr) {
+        ASR::expr_t *step = ASRUtils::expr_value(x->m_step);
+        if (step == nullptr || !ASR::is_a<ASR::IntegerConstant_t>(*step)
+                || ASR::down_cast<ASR::IntegerConstant_t>(step)->m_n != 1) {
+            a2c_fail(A, x->base.base.loc, "a substring with a stride");
+            return;
+        }
+    }
+    A2CStr S;
+    S.ptr = cmm_local(f, CMM_INT, "sub_ptr");
+    S.len = cmm_local(f, CMM_INT, "sub_len");
+    int32_t lo = cmm_local(f, CMM_INT, "sub_lo");
+    int32_t e = x->m_start != nullptr ? a2c_expr(A, x->m_start) : cmm_int(f, 1);
+    if (e < 0) return;
+    cmm_assign(f, lo, e);
+    e = x->m_end != nullptr ? a2c_expr(A, x->m_end) : a2c_slen(A, x->m_arg);
+    if (e < 0) return;
+    cmm_assign(f, S.len, cmm_op2(f, CMM_ADDI,
+        cmm_op2(f, CMM_SUBI, e, cmm_var(f, lo)), cmm_int(f, 1)));
+    a2c_clamp(A, S.len);
+    e = a2c_sptr(A, x->m_arg);
+    if (e < 0) return;
+    cmm_assign(f, S.ptr, cmm_op2(f, CMM_ADDI, e,
+        cmm_op2(f, CMM_SUBI, cmm_var(f, lo), cmm_int(f, 1))));
+    A->spre[(ASR::expr_t*)x] = S;
+}
+
+static void a2c_item(A2C *A, ASR::StringItem_t *x) {
+    CmmFun *f = A->f;
+    A2CStr S;
+    S.ptr = cmm_local(f, CMM_INT, "item_ptr");
+    S.len = cmm_local(f, CMM_INT, "item_len");
+    int32_t i = a2c_expr(A, x->m_idx);
+    int32_t p = a2c_sptr(A, x->m_arg);
+    if (i < 0 || p < 0) return;
+    cmm_assign(f, S.ptr, cmm_op2(f, CMM_ADDI, p,
+        cmm_op2(f, CMM_SUBI, i, cmm_int(f, 1))));
+    cmm_assign(f, S.len, cmm_int(f, 1));
+    A->spre[(ASR::expr_t*)x] = S;
+}
+
+static void a2c_minmax(A2C *A, ASR::IntrinsicElementalFunction_t *x, bool max) {
+    CmmFun *f = A->f;
+    int32_t r = cmm_local(f, CMM_INT, max ? "max" : "min");
+    int32_t t = cmm_local(f, CMM_INT, "arg");
+    for (size_t k = 0; k < x->n_args; k++) {
+        int32_t e = a2c_expr(A, x->m_args[k]);
+        if (e < 0) return;
+        cmm_assign(f, k == 0 ? r : t, e);
+        if (k == 0) continue;
+        cmm_if(f, cmm_cmp(f, CMM_CMPI, max ? CMM_GT : CMM_LT, cmm_var(f, t),
+            cmm_var(f, r)));
+        cmm_assign(f, r, cmm_var(f, t));
+        cmm_end(f);
+    }
+    A->pre[(ASR::expr_t*)x] = r;
+}
+
+static void a2c_walk(A2C *A, ASR::expr_t *e);
+
+static void a2c_walk2(A2C *A, ASR::expr_t *a, ASR::expr_t *b) {
+    a2c_walk(A, a);
+    a2c_walk(A, b);
+}
+
+static void a2c_walk(A2C *A, ASR::expr_t *e) {
+    if (e == nullptr || A->failed || A->depth >= A2C_MAXDEPTH) return;
+    if (a2c_isconst(ASRUtils::expr_value(e)) || a2c_strconst(e) != nullptr) {
+        return;
+    }
+    A->depth++;
+    switch (e->type) {
+        case ASR::exprType::IntegerBinOp: {
+            ASR::IntegerBinOp_t *x = ASR::down_cast<ASR::IntegerBinOp_t>(e);
+            a2c_walk2(A, x->m_left, x->m_right);
+            break;
+        }
+        case ASR::exprType::RealBinOp: {
+            ASR::RealBinOp_t *x = ASR::down_cast<ASR::RealBinOp_t>(e);
+            a2c_walk2(A, x->m_left, x->m_right);
+            break;
+        }
+        case ASR::exprType::LogicalBinOp: {
+            ASR::LogicalBinOp_t *x = ASR::down_cast<ASR::LogicalBinOp_t>(e);
+            a2c_walk2(A, x->m_left, x->m_right);
+            break;
+        }
+        case ASR::exprType::IntegerCompare: {
+            ASR::IntegerCompare_t *x = ASR::down_cast<ASR::IntegerCompare_t>(e);
+            a2c_walk2(A, x->m_left, x->m_right);
+            break;
+        }
+        case ASR::exprType::RealCompare: {
+            ASR::RealCompare_t *x = ASR::down_cast<ASR::RealCompare_t>(e);
+            a2c_walk2(A, x->m_left, x->m_right);
+            break;
+        }
+        case ASR::exprType::LogicalCompare: {
+            ASR::LogicalCompare_t *x = ASR::down_cast<ASR::LogicalCompare_t>(e);
+            a2c_walk2(A, x->m_left, x->m_right);
+            break;
+        }
+        case ASR::exprType::StringCompare: {
+            ASR::StringCompare_t *x = ASR::down_cast<ASR::StringCompare_t>(e);
+            a2c_walk2(A, x->m_left, x->m_right);
+            break;
+        }
+        case ASR::exprType::IntegerUnaryMinus:
+            a2c_walk(A, ASR::down_cast<ASR::IntegerUnaryMinus_t>(e)->m_arg);
+            break;
+        case ASR::exprType::IntegerBitNot:
+            a2c_walk(A, ASR::down_cast<ASR::IntegerBitNot_t>(e)->m_arg);
+            break;
+        case ASR::exprType::RealUnaryMinus:
+            a2c_walk(A, ASR::down_cast<ASR::RealUnaryMinus_t>(e)->m_arg);
+            break;
+        case ASR::exprType::LogicalNot:
+            a2c_walk(A, ASR::down_cast<ASR::LogicalNot_t>(e)->m_arg);
+            break;
+        case ASR::exprType::Cast:
+            a2c_walk(A, ASR::down_cast<ASR::Cast_t>(e)->m_arg);
+            break;
+        case ASR::exprType::StringLen:
+            a2c_walk(A, ASR::down_cast<ASR::StringLen_t>(e)->m_arg);
+            break;
+        case ASR::exprType::Ichar:
+            a2c_walk(A, ASR::down_cast<ASR::Ichar_t>(e)->m_arg);
+            break;
+        case ASR::exprType::FunctionCall: {
+            ASR::FunctionCall_t *x = ASR::down_cast<ASR::FunctionCall_t>(e);
+            for (size_t k = 0; k < x->n_args; k++) {
+                a2c_walk(A, x->m_args[k].m_value);
+            }
+            break;
+        }
+        case ASR::exprType::IntrinsicElementalFunction: {
+            typedef ASRUtils::IntrinsicElementalFunctions Id;
+            ASR::IntrinsicElementalFunction_t *x
+                = ASR::down_cast<ASR::IntrinsicElementalFunction_t>(e);
+            A2CType T;
+            for (size_t k = 0; k < x->n_args; k++) {
+                a2c_walk(A, x->m_args[k]);
+            }
+            bool max = x->m_intrinsic_id == (int64_t)Id::Max;
+            bool min = x->m_intrinsic_id == (int64_t)Id::Min;
+            if ((max || min) && x->n_args > 0 && x->m_type != nullptr
+                    && a2c_type(x->m_type, &T) && T.ty == CMM_INT
+                    && !A->failed) {
+                a2c_minmax(A, x, max);
+            }
+            break;
+        }
+        case ASR::exprType::StringSection: {
+            ASR::StringSection_t *x = ASR::down_cast<ASR::StringSection_t>(e);
+            a2c_walk(A, x->m_arg);
+            a2c_walk2(A, x->m_start, x->m_end);
+            if (!A->failed) a2c_section(A, x);
+            break;
+        }
+        case ASR::exprType::StringItem: {
+            ASR::StringItem_t *x = ASR::down_cast<ASR::StringItem_t>(e);
+            a2c_walk2(A, x->m_arg, x->m_idx);
+            if (!A->failed) a2c_item(A, x);
+            break;
+        }
+        default:
+            break;
+    }
+    A->depth--;
+}
+
+static int32_t a2c_scompare(A2C *A, ASR::StringCompare_t *x) {
+    CmmFun *f = A->f;
+    int32_t args[4];
+    args[0] = a2c_sptr(A, x->m_left);
+    args[1] = a2c_slen(A, x->m_left);
+    args[2] = a2c_sptr(A, x->m_right);
+    args[3] = a2c_slen(A, x->m_right);
+    if (args[0] < 0 || args[1] < 0 || args[2] < 0 || args[3] < 0) return -1;
+    int32_t r = cmm_call(f, "_lfortran_str_compare", CMM_INT, args, 4, false);
+    return cmm_cmp(f, CMM_CMPI, a2c_cmpop(x->m_op),
+        cmm_ext(f, CMM_SEXT, 32, r), cmm_int(f, 0));
+}
+
 static int32_t a2c_byref(A2C *A, ASR::expr_t *actual) {
     A2CType T;
     const ASR::Variable_t *v = a2c_variable(actual);
@@ -372,6 +628,11 @@ static int32_t a2c_call(A2C *A, ASR::symbol_t *name, ASR::call_arg_t *args,
         }
         ret = (CmmType)R.ty;
     }
+    bool top = a2c_enter(A);
+    for (size_t k = 0; top && k < nargs; k++) {
+        a2c_walk(A, args[k].m_value);
+    }
+    if (A->failed) return -1;
     Vec<int32_t> argv;
     argv.reserve(*A->al, nargs);
     for (size_t k = 0; k < nargs; k++) {
@@ -386,6 +647,22 @@ static int32_t a2c_call(A2C *A, ASR::symbol_t *name, ASR::call_arg_t *args,
                 return a2c_fail(A, loc, "an absent argument passed by value");
             }
             e = cmm_int(A->f, 0);
+        } else if (a2c_strtype(formal->m_type) != nullptr) {
+            if (ASR::is_a<ASR::Allocatable_t>(*formal->m_type)) {
+                const ASR::Variable_t *v = a2c_variable(actual);
+                const A2CVar *s = a2c_strvar(A, actual);
+                if (s == nullptr || !ASR::is_a<ASR::Allocatable_t>(*v->m_type)) {
+                    return a2c_fail(A, actual->base.loc,
+                        "this argument for an allocatable string");
+                }
+                e = a2c_addr(A, s);
+            } else if (ASRUtils::is_string_dummy_with_hidden_length(*fn,
+                    fn->m_args[k])) {
+                e = a2c_sptr(A, actual);
+            } else {
+                return a2c_fail(A, actual->base.loc,
+                    "a string argument passed this way");
+            }
         } else if (formal->m_value_attr) {
             e = a2c_expr(A, actual);
         } else {
@@ -396,6 +673,7 @@ static int32_t a2c_call(A2C *A, ASR::symbol_t *name, ASR::call_arg_t *args,
     }
     int32_t r = cmm_call(A->f, a2c_fname(A, fn), ret, argv.p, (int32_t)nargs,
         false);
+    if (top) A->busy = false;
     return ret == CMM_INT ? a2c_wrap(A, r, R.size) : r;
 }
 
@@ -417,6 +695,20 @@ static int32_t a2c_intrinsic(A2C *A, ASR::IntrinsicElementalFunction_t *x) {
         return cmm_call(A->f, T.ty == CMM_F32 ? "sqrtf" : "sqrt", (CmmType)T.ty,
             &a, 1, false);
     }
+    bool max = x->m_intrinsic_id == (int64_t)Id::Max;
+    bool min = x->m_intrinsic_id == (int64_t)Id::Min;
+    if ((max || min) && x->n_args > 0 && T.ty != CMM_INT) {
+        const char *fn = T.ty == CMM_F32 ? (max ? "fmaxf" : "fminf")
+            : (max ? "fmax" : "fmin");
+        int32_t args[2];
+        args[0] = a2c_expr(A, x->m_args[0]);
+        for (size_t k = 1; k < x->n_args && args[0] >= 0; k++) {
+            args[1] = a2c_expr(A, x->m_args[k]);
+            if (args[1] < 0) return -1;
+            args[0] = cmm_call(A->f, fn, (CmmType)T.ty, args, 2, false);
+        }
+        return args[0];
+    }
     return a2c_fail(A, x->base.base.loc, "this intrinsic");
 }
 
@@ -427,6 +719,13 @@ static int32_t a2c_expr(A2C *A, ASR::expr_t *e) {
     }
     ASR::expr_t *value = ASRUtils::expr_value(e);
     if (a2c_isconst(value)) return a2c_const(A, value);
+    bool top = a2c_enter(A);
+    if (top) a2c_walk(A, e);
+    auto hoisted = A->pre.find(e);
+    if (hoisted != A->pre.end()) {
+        if (top) A->busy = false;
+        return cmm_var(A->f, hoisted->second);
+    }
     A->depth++;
     int32_t r = -1;
     int32_t a = -1;
@@ -519,16 +818,78 @@ static int32_t a2c_expr(A2C *A, ASR::expr_t *e) {
             r = a2c_intrinsic(A,
                 ASR::down_cast<ASR::IntrinsicElementalFunction_t>(e));
             break;
+        case ASR::exprType::StringLen: {
+            ASR::StringLen_t *x = ASR::down_cast<ASR::StringLen_t>(e);
+            A2CType T;
+            if (!a2c_type(x->m_type, &T)) {
+                r = a2c_fail(A, e->base.loc, "this integer kind");
+                break;
+            }
+            r = a2c_wrap(A, a2c_slen(A, x->m_arg), T.size);
+            break;
+        }
+        case ASR::exprType::StringCompare:
+            r = a2c_scompare(A, ASR::down_cast<ASR::StringCompare_t>(e));
+            break;
+        case ASR::exprType::Ichar:
+            a = a2c_sptr(A, ASR::down_cast<ASR::Ichar_t>(e)->m_arg);
+            if (a >= 0) r = cmm_load(A->f, CMM_U8, a);
+            break;
         default:
             r = a2c_fail(A, e->base.loc, "this expression (ASR expr "
                 + std::to_string((int)e->type) + ")");
             break;
     }
     A->depth--;
+    if (top) A->busy = false;
     if (r < 0 && !A->failed) {
         a2c_fail(A, e->base.loc, "this expression");
     }
     return r;
+}
+
+static void a2c_sassign(A2C *A, ASR::Assignment_t *x) {
+    CmmFun *f = A->f;
+    const Location &loc = x->base.base.loc;
+    int32_t args[8];
+    if (x->m_move_allocation) {
+        a2c_fail(A, loc, "a move of a string allocation");
+        return;
+    }
+    A->busy = true;
+    a2c_walk(A, x->m_target);
+    a2c_walk(A, x->m_value);
+    if (A->failed) return;
+    const ASR::Variable_t *v = a2c_variable(x->m_target);
+    const A2CVar *s = a2c_strvar(A, x->m_target);
+    if (s != nullptr && v->m_storage != ASR::storage_typeType::Parameter) {
+        ASR::String_t *st = a2c_strtype(v->m_type);
+        args[0] = a2c_allocator(A);
+        args[1] = a2c_addr(A, s);
+        args[2] = a2c_lenaddr(A, s);
+        args[3] = cmm_int(f, ASR::is_a<ASR::Allocatable_t>(*v->m_type) ? 1 : 0);
+        args[4] = cmm_int(f, st->m_len_kind
+            == ASR::string_length_kindType::DeferredLength ? 1 : 0);
+        args[5] = a2c_sptr(A, x->m_value);
+        args[6] = a2c_slen(A, x->m_value);
+        args[7] = cmm_int(f, 1);
+        if (args[5] < 0 || args[6] < 0) return;
+        cmm_expr(f, cmm_call(f, "_lfortran_strcpy_alloc", CMM_VOID, args, 8,
+            false));
+    } else if (A->spre.find(x->m_target) != A->spre.end()) {
+        args[0] = a2c_sptr(A, x->m_target);
+        args[1] = a2c_slen(A, x->m_target);
+        args[2] = a2c_sptr(A, x->m_value);
+        args[3] = a2c_slen(A, x->m_value);
+        args[4] = cmm_int(f, 1);
+        if (args[2] < 0 || args[3] < 0) return;
+        cmm_expr(f, cmm_call(f, "_lfortran_copy_str_and_pad", CMM_VOID, args,
+            5, false));
+    } else {
+        a2c_fail(A, loc, "an assignment to this kind of target");
+        return;
+    }
+    A->busy = false;
 }
 
 static void a2c_assign(A2C *A, ASR::Assignment_t *x) {
@@ -537,16 +898,73 @@ static void a2c_assign(A2C *A, ASR::Assignment_t *x) {
         a2c_stmts(A, &x->m_overloaded, 1);
         return;
     }
+    if (a2c_strtype(ASRUtils::expr_type(x->m_target)) != nullptr) {
+        a2c_sassign(A, x);
+        return;
+    }
     const ASR::Variable_t *v = a2c_variable(x->m_target);
     const A2CVar *s = v != nullptr ? a2c_lookup(A, v) : nullptr;
     if (s == nullptr || !a2c_type(v->m_type, &T)) {
         a2c_fail(A, x->base.base.loc, "an assignment to this kind of target");
         return;
     }
-    int32_t addr = a2c_addr(A, s);
     int32_t e = a2c_expr(A, x->m_value);
     if (e < 0) return;
-    cmm_store(A->f, (CmmChunk)T.chunk, addr, e);
+    cmm_store(A->f, (CmmChunk)T.chunk, a2c_addr(A, s), e);
+}
+
+static void a2c_sfree(A2C *A, const A2CVar *s) {
+    CmmFun *f = A->f;
+    int32_t args[2];
+    args[0] = a2c_allocator(A);
+    args[1] = cmm_load(f, CMM_W64, a2c_addr(A, s));
+    cmm_expr(f, cmm_call(f, "_lfortran_free_alloc", CMM_VOID, args, 2, false));
+    cmm_store(f, CMM_W64, a2c_addr(A, s), cmm_int(f, 0));
+    cmm_store(f, CMM_W64, a2c_lenaddr(A, s), cmm_int(f, 0));
+}
+
+static void a2c_dealloc(A2C *A, ASR::expr_t **vars, size_t n,
+        const Location &loc) {
+    for (size_t k = 0; k < n; k++) {
+        const ASR::Variable_t *v = a2c_variable(vars[k]);
+        const A2CVar *s = a2c_strvar(A, vars[k]);
+        if (s == nullptr || !ASR::is_a<ASR::Allocatable_t>(*v->m_type)) {
+            a2c_fail(A, loc, "this deallocation");
+            return;
+        }
+        a2c_sfree(A, s);
+    }
+}
+
+static void a2c_allocate(A2C *A, ASR::Allocate_t *x) {
+    CmmFun *f = A->f;
+    const Location &loc = x->base.base.loc;
+    if (x->m_stat != nullptr || x->m_errmsg != nullptr
+            || x->m_source != nullptr) {
+        a2c_fail(A, loc, "an allocation with stat, errmsg or source");
+        return;
+    }
+    for (size_t k = 0; k < x->n_args; k++) {
+        ASR::alloc_arg_t *a = &x->m_args[k];
+        const ASR::Variable_t *v = a2c_variable(a->m_a);
+        const A2CVar *s = a2c_strvar(A, a->m_a);
+        if (s == nullptr || !ASR::is_a<ASR::Allocatable_t>(*v->m_type)
+                || a->n_dims != 0 || a->m_len_expr == nullptr) {
+            a2c_fail(A, loc, "this allocation");
+            return;
+        }
+        int32_t n = cmm_local(f, CMM_INT, "alloc_len");
+        int32_t e = a2c_expr(A, a->m_len_expr);
+        if (e < 0) return;
+        cmm_assign(f, n, e);
+        a2c_clamp(A, n);
+        int32_t args[2];
+        args[0] = a2c_allocator(A);
+        args[1] = cmm_var(f, n);
+        cmm_store(f, CMM_W64, a2c_addr(A, s), cmm_call(f,
+            "_lfortran_string_malloc_alloc", CMM_INT, args, 2, false));
+        cmm_store(f, CMM_W64, a2c_lenaddr(A, s), cmm_var(f, n));
+    }
 }
 
 static void a2c_while(A2C *A, ASR::WhileLoop_t *x) {
@@ -671,6 +1089,9 @@ static void a2c_loopjump(A2C *A, const char *name, bool cycle,
 
 static void a2c_return(A2C *A) {
     A2CType T;
+    for (size_t k = 0; k < A->owned.n; k++) {
+        a2c_sfree(A, &A->owned.p[k]);
+    }
     if (A->retvar == nullptr) {
         cmm_return(A->f, -1);
         return;
@@ -711,9 +1132,227 @@ static void a2c_stop(A2C *A, ASR::expr_t *code, bool error, const Location &loc)
     cmm_expr(f, cmm_call(f, "exit", CMM_VOID, &e, 1, false));
 }
 
+static ASR::StringConstant_t *a2c_strconst(ASR::expr_t *e) {
+    if (e == nullptr) return nullptr;
+    const ASR::Variable_t *v = a2c_variable(e);
+    if (v != nullptr && v->m_storage == ASR::storage_typeType::Parameter
+            && v->m_value != nullptr) {
+        e = v->m_value;
+    }
+    ASR::expr_t *value = ASRUtils::expr_value(e);
+    if (value != nullptr) e = value;
+    if (!ASR::is_a<ASR::StringConstant_t>(*e)) return nullptr;
+    ASR::StringConstant_t *c = ASR::down_cast<ASR::StringConstant_t>(e);
+    ASR::String_t *t = ASR::down_cast<ASR::String_t>(c->m_type);
+    if (t->m_kind != 1 || t->m_physical_type != ASR::DescriptorString) {
+        return nullptr;
+    }
+    return c;
+}
+
+static bool a2c_nonadvancing(const char *fmt) {
+    size_t n = strlen(fmt);
+    char quote = 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = fmt[i];
+        if (quote != 0) {
+            if (c != quote) continue;
+            if (i + 1 < n && fmt[i + 1] == quote) {
+                i++;
+            } else {
+                quote = 0;
+            }
+            continue;
+        }
+        if (c == '\'' || c == '"') {
+            quote = c;
+            continue;
+        }
+        if (c >= '0' && c <= '9') {
+            size_t repeat = 0;
+            size_t j = i;
+            while (j < n && fmt[j] >= '0' && fmt[j] <= '9') {
+                repeat = repeat * 10 + (size_t)(fmt[j] - '0');
+                if (repeat > n) repeat = n;
+                j++;
+            }
+            if (j < n && (fmt[j] == 'h' || fmt[j] == 'H')) {
+                size_t skip = n - j - 1;
+                if (repeat < skip) skip = repeat;
+                i = j + skip;
+                continue;
+            }
+        }
+        if (c == '$') return true;
+    }
+    return false;
+}
+
+static int32_t a2c_allocator(A2C *A) {
+    return cmm_call(A->f, "_lfortran_get_default_allocator", CMM_INT, nullptr,
+        0, false);
+}
+
+static bool a2c_format(A2C *A, ASR::StringFormat_t *x, int32_t data,
+        int32_t size) {
+    CmmFun *f = A->f;
+    const Location &loc = x->base.base.loc;
+    if (f->nodes.n != (size_t)f->stmt_lo) {
+        a2c_fail(A, loc, "formatting inside an expression");
+        return false;
+    }
+    if (x->n_dtio_bindings != 0 || x->m_dtio_unit != nullptr) {
+        a2c_fail(A, loc, "defined output");
+        return false;
+    }
+    if (x->m_kind != ASR::string_format_kindType::FormatFortran
+            && x->m_kind != ASR::string_format_kindType::FormatFortranLeadingBlank) {
+        a2c_fail(A, loc, "this kind of formatting");
+        return false;
+    }
+    ASR::StringConstant_t *fmt = a2c_strconst(x->m_fmt);
+    if (x->m_fmt != nullptr && fmt == nullptr) {
+        a2c_fail(A, loc, "a format that is not a constant");
+        return false;
+    }
+
+    A->busy = true;
+    for (size_t k = 0; k < x->n_args; k++) {
+        a2c_walk(A, x->m_args[k]);
+    }
+    if (A->failed) return false;
+
+    std::string types;
+    Vec<int32_t> desc;
+    desc.reserve(*A->al, x->n_args + 1);
+    for (size_t k = 0; k < x->n_args; k++) {
+        A2CType T;
+        ASR::expr_t *arg = x->m_args[k];
+        ASR::ttype_t *t = ASRUtils::expr_type(arg);
+        ASR::StringConstant_t *c = a2c_strconst(arg);
+        if (k > 0) types += ",";
+        if (c != nullptr) {
+            int64_t len = (int64_t)strlen(c->m_s);
+            int32_t slot = cmm_newslot(f, 16, 8);
+            types += "S-DESC-K1-" + std::to_string(len);
+            cmm_store(f, CMM_W64, cmm_slot(f, slot),
+                cmm_sym(f, a2c_literal(A, c->m_s)));
+            cmm_store(f, CMM_W64,
+                cmm_op2(f, CMM_ADDI, cmm_slot(f, slot), cmm_int(f, 8)),
+                cmm_int(f, len));
+            desc.push_back(*A->al, slot);
+        } else if (a2c_strtype(t) != nullptr) {
+            int32_t slot = cmm_newslot(f, 16, 8);
+            int32_t p = a2c_sptr(A, arg);
+            if (p < 0) return false;
+            types += "S-DESC-K1";
+            cmm_store(f, CMM_W64, cmm_slot(f, slot), p);
+            int32_t n = a2c_slen(A, arg);
+            if (n < 0) return false;
+            cmm_store(f, CMM_W64,
+                cmm_op2(f, CMM_ADDI, cmm_slot(f, slot), cmm_int(f, 8)), n);
+            desc.push_back(*A->al, slot);
+        } else if (a2c_type(t, &T)) {
+            types += ASRUtils::get_format_type_code(t);
+            desc.push_back(*A->al, -1);
+        } else {
+            a2c_fail(A, arg->base.loc, "output of a value of this type");
+            return false;
+        }
+    }
+
+    Vec<int32_t> argv;
+    argv.reserve(*A->al, x->n_args + 15);
+    argv.push_back(*A->al, a2c_allocator(A));
+    if (fmt != nullptr) {
+        argv.push_back(*A->al, cmm_sym(f, a2c_literal(A, fmt->m_s)));
+        argv.push_back(*A->al, cmm_int(f, (int64_t)strlen(fmt->m_s)));
+    } else {
+        argv.push_back(*A->al, cmm_int(f, 0));
+        argv.push_back(*A->al, cmm_int(f, 0));
+    }
+    argv.push_back(*A->al, cmm_sym(f, a2c_literal(A, types)));
+    argv.push_back(*A->al, cmm_slot(f, size));
+    argv.push_back(*A->al, cmm_int(f, 0));
+    argv.push_back(*A->al, cmm_int(f, 0));
+    argv.push_back(*A->al, cmm_int(f, 0));
+    argv.push_back(*A->al, cmm_int(f, 0));
+    argv.push_back(*A->al, cmm_int(f, 0));
+    argv.push_back(*A->al, cmm_int(f, x->m_kind
+        == ASR::string_format_kindType::FormatFortranLeadingBlank ? 1 : 0));
+    argv.push_back(*A->al, cmm_int(f, 0));
+    argv.push_back(*A->al, cmm_int(f, 0));
+    argv.push_back(*A->al, cmm_int(f, 0));
+    for (size_t k = 0; k < x->n_args; k++) {
+        int32_t e = desc.p[k] >= 0 ? cmm_slot(f, desc.p[k])
+            : a2c_byref(A, x->m_args[k]);
+        if (e < 0) return false;
+        argv.push_back(*A->al, e);
+    }
+    if (x->n_args == 0) argv.push_back(*A->al, cmm_int(f, 0));
+    cmm_assign(f, data, cmm_call(f, "_lcompilers_string_format_fortran",
+        CMM_INT, argv.p, (int32_t)argv.n, true));
+    A->busy = false;
+    return true;
+}
+
+static void a2c_printf(A2C *A, int32_t str, int32_t len, bool advance) {
+    CmmFun *f = A->f;
+    int32_t args[6];
+    args[0] = cmm_sym(f, a2c_literal(A, "%s%s"));
+    args[1] = str;
+    args[2] = len;
+    args[3] = cmm_int(f, 1);
+    args[4] = cmm_sym(f, a2c_literal(A, advance ? "\n" : ""));
+    args[5] = cmm_int(f, advance ? 1 : 0);
+    cmm_expr(f, cmm_call(f, "_lfortran_printf", CMM_VOID, args, 6, false));
+}
+
+static void a2c_print(A2C *A, ASR::Print_t *x) {
+    CmmFun *f = A->f;
+    ASR::expr_t *text = x->m_text;
+    ASR::StringConstant_t *c = a2c_strconst(text);
+    if (c != nullptr) {
+        a2c_printf(A, cmm_sym(f, a2c_literal(A, c->m_s)),
+            cmm_int(f, (int64_t)strlen(c->m_s)), true);
+        return;
+    }
+    if (!ASR::is_a<ASR::StringFormat_t>(*text)) {
+        if (a2c_strtype(ASRUtils::expr_type(text)) == nullptr) {
+            a2c_fail(A, x->base.base.loc, "printing this kind of value");
+            return;
+        }
+        A->busy = true;
+        a2c_walk(A, text);
+        if (A->failed) return;
+        int32_t p = a2c_sptr(A, text);
+        int32_t n = a2c_slen(A, text);
+        if (p < 0 || n < 0) return;
+        a2c_printf(A, p, n, true);
+        A->busy = false;
+        return;
+    }
+    ASR::StringFormat_t *sf = ASR::down_cast<ASR::StringFormat_t>(text);
+    ASR::StringConstant_t *fmt = a2c_strconst(sf->m_fmt);
+    int32_t data = cmm_local(f, CMM_INT, "fmt_data");
+    int32_t size = cmm_newslot(f, 8, 8);
+    if (!a2c_format(A, sf, data, size)) return;
+    a2c_printf(A, cmm_var(f, data), cmm_load(f, CMM_W64, cmm_slot(f, size)),
+        fmt == nullptr || !a2c_nonadvancing(fmt->m_s));
+    int32_t args[2];
+    cmm_if(f, cmm_cmp(f, CMM_CMPI, CMM_NE, cmm_var(f, data), cmm_int(f, 0)));
+    args[0] = a2c_allocator(A);
+    args[1] = cmm_var(f, data);
+    cmm_expr(f, cmm_call(f, "_lfortran_free_alloc", CMM_VOID, args, 2, false));
+    cmm_end(f);
+}
+
 static void a2c_stmt(A2C *A, ASR::stmt_t *st) {
     CmmFun *f = A->f;
     const Location &loc = st->base.loc;
+    A->busy = false;
+    A->pre.clear();
+    A->spre.clear();
     switch (st->type) {
         case ASR::stmtType::Assignment:
             a2c_assign(A, ASR::down_cast<ASR::Assignment_t>(st));
@@ -754,6 +1393,9 @@ static void a2c_stmt(A2C *A, ASR::stmt_t *st) {
         case ASR::stmtType::ErrorStop:
             a2c_stop(A, ASR::down_cast<ASR::ErrorStop_t>(st)->m_code, true, loc);
             break;
+        case ASR::stmtType::Print:
+            a2c_print(A, ASR::down_cast<ASR::Print_t>(st));
+            break;
         case ASR::stmtType::SubroutineCall: {
             ASR::SubroutineCall_t *x = ASR::down_cast<ASR::SubroutineCall_t>(st);
             if (x->m_dt != nullptr) {
@@ -762,6 +1404,25 @@ static void a2c_stmt(A2C *A, ASR::stmt_t *st) {
             }
             int32_t r = a2c_call(A, x->m_name, x->m_args, x->n_args, loc);
             if (r >= 0) cmm_expr(f, r);
+            break;
+        }
+        case ASR::stmtType::Allocate:
+            a2c_allocate(A, ASR::down_cast<ASR::Allocate_t>(st));
+            break;
+        case ASR::stmtType::ExplicitDeallocate: {
+            ASR::ExplicitDeallocate_t *x
+                = ASR::down_cast<ASR::ExplicitDeallocate_t>(st);
+            if (x->m_stat != nullptr || x->m_errmsg != nullptr) {
+                a2c_fail(A, loc, "a deallocation with stat or errmsg");
+                return;
+            }
+            a2c_dealloc(A, x->m_vars, x->n_vars, loc);
+            break;
+        }
+        case ASR::stmtType::ImplicitDeallocate: {
+            ASR::ImplicitDeallocate_t *x
+                = ASR::down_cast<ASR::ImplicitDeallocate_t>(st);
+            a2c_dealloc(A, x->m_vars, x->n_vars, loc);
             break;
         }
         default:
@@ -806,9 +1467,108 @@ static void a2c_data(A2C *A, const ASR::Variable_t *v, const A2CType *T,
     cmm_dint(p, kind, n);
 }
 
+static void a2c_sstatic(A2C *A, const ASR::Variable_t *v, bool define,
+        bool global, bool local) {
+    CmmProg *p = A->prog;
+    ASR::String_t *st = a2c_strtype(v->m_type);
+    bool alloc = ASR::is_a<ASR::Allocatable_t>(*v->m_type);
+    int64_t len = 0;
+    if (!a2c_plain(v)) return;
+    if (v->m_storage == ASR::storage_typeType::Parameter) return;
+    if (!alloc) {
+        ASR::expr_t *n = st->m_len != nullptr ? ASRUtils::expr_value(st->m_len)
+            : nullptr;
+        if (n == nullptr || !ASR::is_a<ASR::IntegerConstant_t>(*n)) return;
+        len = ASR::down_cast<ASR::IntegerConstant_t>(n)->m_n;
+        if (len < 0) len = 0;
+    }
+    A2CVar s;
+    s.kind = A2C_GLOBAL;
+    s.id = -1;
+    s.sym = a2c_str(A, a2c_scope_prefix((const ASR::symbol_t*)v) + v->m_name);
+    if (define) {
+        cmm_dalign(p, 8);
+        cmm_dsymbol(p, s.sym, global);
+        if (alloc) {
+            cmm_dskip(p, 16);
+        } else {
+            const char *data = a2c_str(A, std::string(s.sym) + ".str");
+            ASR::StringConstant_t *c = a2c_strconst(v->m_value);
+            cmm_daddress(p, data);
+            cmm_dint(p, CMM_DINT64, len);
+            cmm_dsymbol(p, data, false);
+            if (c != nullptr && len > 0) {
+                std::string init(c->m_s);
+                init.resize((size_t)len, ' ');
+                cmm_dstring(p, init.c_str(), len);
+            } else {
+                cmm_dskip(p, len > 0 ? len : 1);
+            }
+        }
+    }
+    if (local) {
+        A->locals[v] = s;
+    } else {
+        A->globals[v] = s;
+    }
+}
+
+static void a2c_slocal(A2C *A, const ASR::Variable_t *v) {
+    CmmFun *f = A->f;
+    ASR::String_t *st = a2c_strtype(v->m_type);
+    int32_t args[5];
+    A2CVar s;
+    s.kind = A2C_SLOT;
+    s.id = cmm_newslot(f, 16, 8);
+    s.sym = nullptr;
+    if (ASR::is_a<ASR::Allocatable_t>(*v->m_type)) {
+        cmm_store(f, CMM_W64, a2c_addr(A, &s), cmm_int(f, 0));
+        cmm_store(f, CMM_W64, a2c_lenaddr(A, &s), cmm_int(f, 0));
+        A->locals[v] = s;
+        A->owned.push_back(*A->al, s);
+        return;
+    }
+    if (st->m_len == nullptr) return;
+    ASR::expr_t *n = ASRUtils::expr_value(st->m_len);
+    int32_t len = cmm_local(f, CMM_INT, "str_len");
+    if (n != nullptr && ASR::is_a<ASR::IntegerConstant_t>(*n)
+            && ASR::down_cast<ASR::IntegerConstant_t>(n)->m_n <= A2C_MAXSTACK) {
+        int64_t k = ASR::down_cast<ASR::IntegerConstant_t>(n)->m_n;
+        if (k < 0) k = 0;
+        int32_t data = cmm_newslot(f, k > 0 ? k : 1, 1);
+        cmm_assign(f, len, cmm_int(f, k));
+        cmm_store(f, CMM_W64, a2c_addr(A, &s), cmm_slot(f, data));
+    } else {
+        int32_t e = a2c_expr(A, st->m_len);
+        if (e < 0) return;
+        cmm_assign(f, len, e);
+        a2c_clamp(A, len);
+        args[0] = a2c_allocator(A);
+        args[1] = cmm_var(f, len);
+        cmm_store(f, CMM_W64, a2c_addr(A, &s), cmm_call(f,
+            "_lfortran_string_malloc_alloc", CMM_INT, args, 2, false));
+        A->owned.push_back(*A->al, s);
+    }
+    cmm_store(f, CMM_W64, a2c_lenaddr(A, &s), cmm_var(f, len));
+    A->locals[v] = s;
+    ASR::StringConstant_t *c = a2c_strconst(v->m_value);
+    if (c == nullptr) return;
+    args[0] = cmm_load(f, CMM_W64, a2c_addr(A, &s));
+    args[1] = cmm_var(f, len);
+    args[2] = cmm_sym(f, a2c_literal(A, c->m_s));
+    args[3] = cmm_int(f, (int64_t)strlen(c->m_s));
+    args[4] = cmm_int(f, 1);
+    cmm_expr(f, cmm_call(f, "_lfortran_copy_str_and_pad", CMM_VOID, args, 5,
+        false));
+}
+
 static void a2c_static(A2C *A, const ASR::Variable_t *v, bool define,
         bool global, bool local) {
     A2CType T;
+    if (a2c_strtype(v->m_type) != nullptr) {
+        a2c_sstatic(A, v, define, global, local);
+        return;
+    }
     if (!a2c_type(v->m_type, &T) || !a2c_plain(v)) return;
     if (v->m_storage == ASR::storage_typeType::Parameter) return;
     A2CVar s;
@@ -829,6 +1589,15 @@ static void a2c_locals(A2C *A, SymbolTable *symtab) {
         const ASR::Variable_t *v = ASR::down_cast<ASR::Variable_t>(item.second);
         A2CType T;
         if (A->locals.find(v) != A->locals.end()) continue;
+        if (a2c_strtype(v->m_type) != nullptr) {
+            if (!a2c_plain(v) || v->m_intent != ASR::intentType::Local) continue;
+            if (v->m_storage == ASR::storage_typeType::Save) {
+                a2c_static(A, v, true, false, true);
+            } else if (v->m_storage == ASR::storage_typeType::Default) {
+                a2c_slocal(A, v);
+            }
+            continue;
+        }
         if (!a2c_type(v->m_type, &T) || !a2c_plain(v)) continue;
         if (v->m_storage == ASR::storage_typeType::Parameter) continue;
         if (v->m_storage == ASR::storage_typeType::Save) {
@@ -851,6 +1620,10 @@ static void a2c_locals(A2C *A, SymbolTable *symtab) {
 static void a2c_begin(A2C *A, const char *name, CmmType ret, bool global) {
     A->f = cmm_fun(A->prog, name, ret, global);
     A->locals.clear();
+    A->pre.clear();
+    A->spre.clear();
+    A->busy = false;
+    A->owned.n = 0;
     A->loops.n = 0;
     A->depth = 0;
     A->retvar = nullptr;
@@ -897,7 +1670,9 @@ static void a2c_function(A2C *A, ASR::Function_t *fn) {
             p = cmm_param(f, (CmmType)T.ty, v->m_name);
         } else {
             p = cmm_param(f, CMM_INT, v != nullptr ? v->m_name : "proc");
-            if (known) {
+            bool desc = v != nullptr && a2c_strtype(v->m_type) != nullptr
+                && ASR::is_a<ASR::Allocatable_t>(*v->m_type);
+            if (known || desc) {
                 A2CVar s;
                 s.kind = A2C_REF;
                 s.id = p;
@@ -918,6 +1693,35 @@ static void a2c_function(A2C *A, ASR::Function_t *fn) {
         A->locals[v] = s;
         cmm_store(f, (CmmChunk)T.chunk, cmm_slot(f, s.id),
             cmm_var(f, byval.p[k]));
+    }
+    for (size_t k = 0; k < fn->n_args; k++) {
+        const ASR::Variable_t *v = a2c_variable(fn->m_args[k]);
+        if (v == nullptr || a2c_strtype(v->m_type) == nullptr) continue;
+        if (!ASRUtils::is_string_dummy_with_hidden_length(*fn, fn->m_args[k])) {
+            continue;
+        }
+        A2CVar s;
+        s.kind = A2C_SLOT;
+        s.id = cmm_newslot(f, 16, 8);
+        s.sym = nullptr;
+        cmm_store(f, CMM_W64, cmm_slot(f, s.id), cmm_var(f, byval.p[k]));
+        cmm_store(f, CMM_W64, a2c_lenaddr(A, &s), cmm_int(f, 0));
+        A->locals[v] = s;
+    }
+    for (size_t k = 0; k < fn->n_args && !A->failed; k++) {
+        const ASR::Variable_t *v = a2c_variable(fn->m_args[k]);
+        if (v == nullptr || a2c_strtype(v->m_type) == nullptr) continue;
+        if (!ASRUtils::is_string_dummy_with_hidden_length(*fn, fn->m_args[k])) {
+            continue;
+        }
+        ASR::String_t *st = a2c_strtype(v->m_type);
+        if (st->m_len == nullptr) {
+            a2c_fail(A, loc, "a string argument of this length");
+            return;
+        }
+        int32_t e = a2c_expr(A, st->m_len);
+        if (e < 0) return;
+        cmm_store(f, CMM_W64, a2c_lenaddr(A, a2c_lookup(A, v)), e);
     }
     a2c_locals(A, fn->m_symtab);
     a2c_stmts(A, fn->m_body, fn->n_body);
@@ -986,6 +1790,8 @@ CmmProg *asr_to_cmm(Allocator &al, ASR::TranslationUnit_t &asr,
     A.f = nullptr;
     A.diag = &diagnostics;
     A.failed = false;
+    A.busy = false;
+    A.owned.reserve(al, 8);
     A.depth = 0;
     A.nstrings = 0;
     A.retvar = nullptr;
